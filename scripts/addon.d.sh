@@ -13,7 +13,8 @@ trampoline() {
     exec sh $MAGISKBIN/addon.d.sh "$@"
     exit $?
   elif [ "$1" = post-restore ]; then
-    ps | grep zygote | grep -v grep >/dev/null && BOOTMODE=true || BOOTMODE=false
+    BOOTMODE=false
+    ps | grep zygote | grep -v grep >/dev/null && BOOTMODE=true
     $BOOTMODE || ps -A 2>/dev/null | grep zygote | grep -v grep >/dev/null && BOOTMODE=true
 
     if ! $BOOTMODE; then
@@ -24,7 +25,13 @@ trampoline() {
       [ -z $OUTFD ] && OUTFD=$(ps | grep -v 'grep' | grep -oE 'status_fd=[0-9]+' | cut -d= -f2)
       [ -z $OUTFD ] && OUTFD=$(ps -Af | grep -v 'grep' | grep -oE 'status_fd=[0-9]+' | cut -d= -f2)
     fi
-    ui_print() { $BOOTMODE && log -t Magisk -- "$1" || echo -e "ui_print $1\nui_print" >> /proc/self/fd/$OUTFD; }
+    ui_print() {
+      if $BOOTMODE; then
+        log -t Magisk -- "$1"
+      else
+        echo -e "ui_print $1\nui_print" >> /proc/self/fd/$OUTFD
+      fi
+    }
 
     ui_print "***********************"
     ui_print " Magisk addon.d failed"
@@ -65,6 +72,12 @@ initialize() {
 
 main() {
   if ! $backuptool_ab; then
+    # Restore PREINITDEVICE from previous A-only partition
+    if [ -f config.orig ]; then
+      PREINITDEVICE=$(grep_prop PREINITDEVICE config.orig)
+      rm config.orig
+    fi
+
     # Wait for post addon.d-v1 processes to finish
     sleep 5
   fi
@@ -72,8 +85,6 @@ main() {
   # Ensure we aren't in /tmp/addon.d anymore (since it's been deleted by addon.d)
   mkdir -p $TMPDIR
   cd $TMPDIR
-
-  $BOOTMODE || recovery_actions
 
   if echo $MAGISK_VER | grep -q '\.'; then
     PRETTY_VER=$MAGISK_VER
@@ -88,16 +99,22 @@ main() {
 
   if $backuptool_ab; then
     # Swap the slot for addon.d-v2
-    if [ ! -z $SLOT ]; then [ $SLOT = _a ] && SLOT=_b || SLOT=_a; fi
+    if [ ! -z $SLOT ]; then
+      case $SLOT in
+        _a) SLOT=_b;;
+        _b) SLOT=_a;;
+      esac
+    fi
   fi
 
   find_boot_image
-
   [ -z $BOOTIMAGE ] && abort "! Unable to detect target image"
   ui_print "- Target image: $BOOTIMAGE"
 
+  api_level_arch_detect
+  ui_print "- Device platform: $ABI"
+
   remove_system_su
-  find_manager_apk
   install_magisk
 
   # Cleanups
@@ -117,7 +134,17 @@ case "$1" in
     # Stub
   ;;
   pre-backup)
-    # Stub
+    # Back up PREINITDEVICE from existing partition before OTA on A-only devices
+    if ! $backuptool_ab; then
+      initialize
+      # Suppress ui_print for this stage
+      ui_print() { return; }
+      get_flags
+      find_boot_image
+      $MAGISKBIN/magiskboot unpack "$BOOTIMAGE"
+      $MAGISKBIN/magiskboot cpio ramdisk.cpio "extract .backup/.magisk config.orig"
+      $MAGISKBIN/magiskboot cleanup
+    fi
   ;;
   post-backup)
     # Stub
@@ -128,7 +155,8 @@ case "$1" in
   post-restore)
     initialize
     if $backuptool_ab; then
-      $BOOTMODE && su=su || su=sh
+      su=sh
+      $BOOTMODE && su=su
       exec $su -c "sh $0 addond-v2"
     else
       # Run in background, hack for addon.d-v1
